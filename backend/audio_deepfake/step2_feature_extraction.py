@@ -1,14 +1,11 @@
 """
-STEP 2 — FEATURE EXTRACTION (FoR-norm)
-========================================
-Reads the pre-split FoR-norm dataset (training / validation / testing),
-extracts audio features using librosa, and saves feature matrices as .npy.
-
-Key differences from DEEP-VOICE pipeline:
-  • FoR-norm is already split — we respect those splits, no random re-splitting
-  • Files are already 16 kHz mono WAV — matches our SAMPLE_RATE exactly
-  • Three output splits: train, val, test (not just train/test)
-  • Validation set is saved separately for use in step 3 (threshold tuning)
+STEP 2 — FEATURE EXTRACTION (FoR-norm) — IMPROVED
+====================================================
+Changes from original:
+  • Added spectral rolloff, mel-spectrogram stats, delta-MFCCs
+  • Added tempo and spectral bandwidth
+  • Feature vector: 122 → ~200 features
+  • Better temporal info via delta (velocity) of MFCCs
 
 Run:
     python step2_feature_extraction.py
@@ -24,12 +21,11 @@ from tqdm import tqdm
 DATASET_ROOT = "../dataset/for-norm"
 OUTPUT_DIR   = "features"
 
-# FoR-norm is already at 16 kHz mono — we match that exactly
 SAMPLE_RATE  = 16000
-MAX_DURATION = 4.0    # seconds — clip or pad to this length
-N_MFCC       = 40     # number of MFCC coefficients
+MAX_DURATION = 4.0
+N_MFCC       = 40
+N_MELS       = 64
 
-# Labels
 LABEL_REAL = 0
 LABEL_FAKE = 1
 
@@ -37,52 +33,76 @@ LABEL_FAKE = 1
 
 def extract_features(audio_path, sr=SAMPLE_RATE, max_duration=MAX_DURATION):
     """
-    Extracts a fixed-size 122-feature vector from one audio file.
+    Extracts a fixed-size feature vector from one audio file.
 
     Features:
-      - MFCC mean & std           (40 × 2 = 80)
-      - Chroma mean & std         (12 × 2 = 24)
-      - Spectral contrast mean & std (7 × 2 = 14)
-      - Zero crossing rate mean & std          (2)
-      - RMS energy mean & std                  (2)
-      ──────────────────────────────────────────────
-      Total: 122 features
+      - MFCC mean & std                     (40 × 2 = 80)
+      - Delta-MFCC mean & std               (40 × 2 = 80)  ← NEW: captures dynamics
+      - Chroma mean & std                   (12 × 2 = 24)
+      - Spectral contrast mean & std        ( 7 × 2 = 14)
+      - Mel-spectrogram mean & std          (64 × 2 = 128) ← NEW: richer freq info
+      - Spectral rolloff mean & std                     (2) ← NEW
+      - Spectral bandwidth mean & std                   (2) ← NEW
+      - Zero crossing rate mean & std                   (2)
+      - RMS energy mean & std                           (2)
+      ────────────────────────────────────────────────────
+      Total: ~334 features
     """
     max_samples = int(sr * max_duration)
 
     try:
-        # FoR-norm WAVs are already 16 kHz mono — librosa will still work fine
         y, _ = librosa.load(audio_path, sr=sr, duration=max_duration, mono=True)
-    except Exception as e:
+    except Exception:
         return None
 
-    # Pad if shorter than max_duration
     if len(y) < max_samples:
         y = np.pad(y, (0, max_samples - len(y)))
 
     features = []
 
-    # 1. MFCCs — captures vocal tract shape (most important for deepfake detection)
+    # 1. MFCCs
     mfcc = librosa.feature.mfcc(y=y, sr=sr, n_mfcc=N_MFCC)
     features.extend(np.mean(mfcc, axis=1))
     features.extend(np.std(mfcc, axis=1))
 
-    # 2. Chroma — pitch class energy distribution
+    # 2. Delta-MFCCs — captures how MFCCs change over time (temporal dynamics)
+    #    Deepfakes often have unnatural transitions — this catches them
+    delta_mfcc = librosa.feature.delta(mfcc)
+    features.extend(np.mean(delta_mfcc, axis=1))
+    features.extend(np.std(delta_mfcc, axis=1))
+
+    # 3. Chroma
     chroma = librosa.feature.chroma_stft(y=y, sr=sr)
     features.extend(np.mean(chroma, axis=1))
     features.extend(np.std(chroma, axis=1))
 
-    # 3. Spectral contrast — difference between peaks and valleys in spectrum
+    # 4. Spectral contrast
     contrast = librosa.feature.spectral_contrast(y=y, sr=sr)
     features.extend(np.mean(contrast, axis=1))
     features.extend(np.std(contrast, axis=1))
 
-    # 4. Zero crossing rate — how often signal crosses zero (smoothness)
+    # 5. Mel-spectrogram — finer frequency resolution than MFCCs
+    mel = librosa.feature.melspectrogram(y=y, sr=sr, n_mels=N_MELS)
+    mel_db = librosa.power_to_db(mel, ref=np.max)
+    features.extend(np.mean(mel_db, axis=1))
+    features.extend(np.std(mel_db, axis=1))
+
+    # 6. Spectral rolloff — frequency below which 85% of energy is concentrated
+    rolloff = librosa.feature.spectral_rolloff(y=y, sr=sr)
+    features.append(np.mean(rolloff))
+    features.append(np.std(rolloff))
+
+    # 7. Spectral bandwidth — width of the spectral distribution
+    bandwidth = librosa.feature.spectral_bandwidth(y=y, sr=sr)
+    features.append(np.mean(bandwidth))
+    features.append(np.std(bandwidth))
+
+    # 8. Zero crossing rate
     zcr = librosa.feature.zero_crossing_rate(y)
     features.append(np.mean(zcr))
     features.append(np.std(zcr))
 
-    # 5. RMS energy — volume/loudness dynamics
+    # 9. RMS energy
     rms = librosa.feature.rms(y=y)
     features.append(np.mean(rms))
     features.append(np.std(rms))
@@ -93,10 +113,6 @@ def extract_features(audio_path, sr=SAMPLE_RATE, max_duration=MAX_DURATION):
 # ─── LOAD ONE SPLIT ───────────────────────────────────────────────────────────
 
 def load_split(split_name):
-    """
-    Loads all real + fake files from one FoR-norm split folder.
-    Returns X (feature matrix) and y (labels).
-    """
     supported = (".wav", ".mp3", ".flac", ".ogg")
 
     real_dir = os.path.join(DATASET_ROOT, split_name, "real")
@@ -115,8 +131,8 @@ def load_split(split_name):
         (real_dir, LABEL_REAL, "real"),
         (fake_dir, LABEL_FAKE, "fake"),
     ]:
-        files   = [f for f in os.listdir(folder) if f.lower().endswith(supported)]
-        failed  = 0
+        files  = [f for f in os.listdir(folder) if f.lower().endswith(supported)]
+        failed = 0
 
         print(f"  [{split_name}/{label_name}]  {len(files):,} files")
 
@@ -146,35 +162,29 @@ def load_split(split_name):
 def main():
     print("=" * 60)
     print("PRISM — Audio Deepfake Detection")
-    print("Step 2: Feature Extraction (FoR-norm)")
+    print("Step 2: Feature Extraction (FoR-norm) — IMPROVED")
     print("=" * 60)
-    print(f"\n  Dataset : {DATASET_ROOT}")
+    print(f"\n  Dataset     : {DATASET_ROOT}")
     print(f"  Sample rate : {SAMPLE_RATE} Hz  |  Max duration : {MAX_DURATION}s")
-    print(f"  Features per clip : 122\n")
+    print(f"  New features: delta-MFCCs, mel-spectrogram, rolloff, bandwidth\n")
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-    # ── Training split ──────────────────────────────────────────────────────
     print("── training ────────────────────────────────────────────────")
     X_train, y_train = load_split("training")
 
-    # ── Validation split ────────────────────────────────────────────────────
     print("── validation ──────────────────────────────────────────────")
     X_val, y_val = load_split("validation")
 
-    # ── Testing split ───────────────────────────────────────────────────────
     print("── testing ─────────────────────────────────────────────────")
     X_test, y_test = load_split("testing")
 
-    # ── Summary ─────────────────────────────────────────────────────────────
     print("─" * 60)
-    print(f"  Feature vector size : {X_train.shape[1]}")
+    print(f"  Feature vector size : {X_train.shape[1]}  (was 122)")
     print(f"  Train   : {len(X_train):>7,} samples")
     print(f"  Val     : {len(X_val):>7,} samples")
     print(f"  Test    : {len(X_test):>7,} samples")
-    print(f"  Total   : {len(X_train)+len(X_val)+len(X_test):>7,} samples")
 
-    # ── Save ────────────────────────────────────────────────────────────────
     saves = {
         "X_train.npy": X_train, "y_train.npy": y_train,
         "X_val.npy":   X_val,   "y_val.npy":   y_val,
@@ -184,9 +194,6 @@ def main():
         np.save(os.path.join(OUTPUT_DIR, fname), arr)
 
     print(f"\n✓ Features saved to '{OUTPUT_DIR}/'")
-    print("  X_train / y_train  — used in step3 for training")
-    print("  X_val   / y_val    — used in step3 for threshold tuning")
-    print("  X_test  / y_test   — used in step4 for final evaluation")
     print("\nProceed to step3_train_model.py")
 
 if __name__ == "__main__":
