@@ -746,33 +746,50 @@
     document.getElementById("video-loading").classList.remove("show");
   }
 
-  function runAnalysis(type) {
+  async function runAnalysis(type) {
+    if (type !== 'video') return; // your backend only handles video
+
     const btn = document.getElementById(type + "-analyze-btn");
     const loading = document.getElementById(type + "-loading");
     const result = document.getElementById(type + "-result");
+    const fileInput = document.getElementById(type + "-input");
 
     btn.disabled = true;
     loading.classList.add("show");
     result.classList.remove("show");
 
-    setTimeout(() => {
-      loading.classList.remove("show");
-      const isFake = Math.random() > 0.45;
-      const conf = Math.round(72 + Math.random() * 24);
+    const formData = new FormData();
+    formData.append("file", fileInput.files[0]);
 
-      const badge = document.getElementById(type + "-badge");
-      badge.textContent = isFake ? "DEEPFAKE" : "AUTHENTIC";
-      badge.className =
-        "result-badge " + (isFake ? "badge-fake" : "badge-real");
+    try {
+        const response = await fetch("http://localhost:8000/detect/video", {
+            method: "POST",
+            body: formData
+        });
 
-      document.getElementById(type + "-conf-label").textContent = conf + "%";
-      document.getElementById(type + "-conf-bar").style.width = conf + "%";
-      document.getElementById(type + "-status").textContent = isFake
-        ? "Manipulation detected"
-        : "No manipulation found";
+        const data = await response.json();
 
-      result.classList.add("show");
-      btn.disabled = false;
-    }, 2200);
-  }
+        if (!response.ok) throw new Error(data.detail || "Detection failed");
+
+        const isFake = data.verdict === "DEEPFAKE";
+
+        const badge = document.getElementById(type + "-badge");
+        badge.textContent = data.verdict;
+        badge.className = "result-badge " + (isFake ? "badge-fake" : "badge-real");
+
+        document.getElementById(type + "-conf-label").textContent = data.confidence + "%";
+        document.getElementById(type + "-conf-bar").style.width = data.confidence + "%";
+        document.getElementById(type + "-status").textContent = isFake
+            ? "Manipulation detected"
+            : "No manipulation found";
+
+        result.classList.add("show");
+
+    } catch (err) {
+        alert("Error: " + err.message);
+    } finally {
+        loading.classList.remove("show");
+        btn.disabled = false;
+    }
+}
 </script>
