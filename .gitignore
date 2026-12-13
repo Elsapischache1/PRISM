@@ -16,9 +16,8 @@ env/
 .env/
 
 # ── Model & feature files (large binaries — use Git LFS or exclude entirely) ──
-audio_deepfake/model/*.joblib
-audio_deepfake/features/*.npy
-video_deepfake/features/
+backend/audio_deepfake/features/
+backend/video_deepfake/features/
 backend/video_deepfake/model/checkpoints/
 backend/video_deepfake/results/
 
@@ -35,8 +34,9 @@ dataset/
 *.mkv
 
 # ── Plots & outputs ────────────────────────────────────────────────────────────
-audio_deepfake/plots/
-video_deepfake/plots/
+backend/audio_deepfake/plots/*
+!backend/audio_deepfake/plots/evaluation.png
+backend/video_deepfake/plots/
 
 # ── Environment & secrets ─────────────────────────────────────────────────────
 .env
